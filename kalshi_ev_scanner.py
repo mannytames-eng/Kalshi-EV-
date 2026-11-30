@@ -22,6 +22,7 @@ Usage:
 
 import argparse
 import base64
+import json
 import math
 import os
 import re
@@ -3917,6 +3918,41 @@ def build_all_player_props(
     return player_lookup, credits_spent
 
 
+# ── Prop skip log (2026-11-30) ──────────────────────────────────────────────
+# Diagnostic only: every prop candidate that cleared the edge threshold but was
+# dropped before becoming a bet gets one JSON line (reason + numbers), so "why so
+# few edges" can be answered from data instead of from stdout that Railway
+# discards on each redeploy. Never raises, never changes which bets are flagged.
+PROP_SKIP_LOG_FILE = os.path.join(os.environ.get("DATA_DIR", "."), "ev_prop_skip_log.jsonl")
+_PROP_SKIP_LOG_MAX_BYTES = 5 * 1024 * 1024
+_PROP_SKIP_LOG_REPEAT_S  = 30 * 60   # same (ticker, side, reason) logged at most every 30 min
+_prop_skip_last: Dict[Tuple[str, str, str], float] = {}
+
+def _log_prop_skip(sport: str, ticker: str, player: str, side: str, reason: str,
+                   adj_edge: float, k_side: float = None, detail: dict = None) -> None:
+    try:
+        now = time.time()
+        key = (ticker, side, reason.split(":")[0])
+        if now - _prop_skip_last.get(key, 0.0) < _PROP_SKIP_LOG_REPEAT_S:
+            return
+        _prop_skip_last[key] = now
+        rec = {"ts": datetime.now(timezone.utc).isoformat(), "sport": sport, "ticker": ticker,
+               "player": player, "side": side, "reason": reason,
+               "adj_edge_pct": round(adj_edge * 100, 2),
+               "kalshi": round(k_side, 4) if isinstance(k_side, (int, float)) else None}
+        if detail:
+            rec["detail"] = detail
+        try:
+            if os.path.getsize(PROP_SKIP_LOG_FILE) > _PROP_SKIP_LOG_MAX_BYTES:
+                os.replace(PROP_SKIP_LOG_FILE, PROP_SKIP_LOG_FILE + ".1")
+        except OSError:
+            pass
+        with open(PROP_SKIP_LOG_FILE, "a") as f:
+            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+    except Exception:
+        pass
+
+
 def scan_player_props(
     odds_sport: str = "baseball_mlb",
     abbr_map: Optional[Dict[str, str]] = None,
@@ -4340,6 +4376,10 @@ def scan_player_props(
             print(
                 f"  ✗ prop  {matched.get('player','?'):<25} REJECTED — adj edge {best_adj:.1%} > PROP_MAX_EDGE {PROP_MAX_EDGE:.0%}"
             )
+            _log_prop_skip(sport_label, _snap_ticker, matched.get("player", "?"),
+                           "YES" if yes_adj >= no_adj else "NO", "over_max_edge", best_adj,
+                           yes_ask if yes_adj >= no_adj else 1 - yes_bid,
+                           {"pin_line": pin_line, "threshold": threshold, "fair_source": matched.get("fair_source")})
             continue
         # Strikeout-specific hard cap (automation backstop). Real KXMLBKS edges are
         # 2–4%; anything > STRIKEOUT_MAX_EDGE is a collision/stale line, never a
@@ -4353,6 +4393,8 @@ def scan_player_props(
                 f"  ✗ prop  {matched.get('player','?'):<25} REJECTED — strikeout edge {best_adj:.1%} "
                 f"> STRIKEOUT_MAX_EDGE {STRIKEOUT_MAX_EDGE:.0%} (real K edges are 2–4%; large = collision/stale)"
             )
+            _log_prop_skip(sport_label, _snap_ticker, matched.get("player", "?"),
+                           "YES" if yes_adj >= no_adj else "NO", "over_strikeout_cap", best_adj)
             continue
 
         # ── Large Pinnacle-only edge → DEFER (wait for retail) ────────────────
@@ -4370,6 +4412,11 @@ def scan_player_props(
                 f"DEFERRED — Pinnacle-only edge {best_adj:.1%} ≥ {PROP_PIN_ONLY_MAX_EDGE:.0%}, "
                 f"waiting for retail (DK/FD) to post & confirm before funding"
             )
+            _log_prop_skip(sport_label, _snap_ticker, matched.get("player", "?"),
+                           "YES" if yes_adj >= no_adj else "NO", "deferred_pin_only_no_retail", best_adj,
+                           yes_ask if yes_adj >= no_adj else 1 - yes_bid,
+                           {"pin_line": pin_line, "threshold": threshold, "fair_source": matched.get("fair_source"),
+                            "books": sorted((matched.get("books_detail") or {}).keys())})
             continue
 
         if _tb_no_exp:
@@ -4385,6 +4432,8 @@ def scan_player_props(
 
         # Price floor — same rule as game-line scanner
         if k_side < MIN_KALSHI_PRICE:
+            _log_prop_skip(sport_label, _snap_ticker, matched.get("player", "?"), side,
+                           "below_min_kalshi_price", adj_edge, k_side)
             continue
 
         matchup   = search_title.split(":")[0].strip() if ":" in search_title else search_title
@@ -4421,6 +4470,11 @@ def scan_player_props(
                 f"  ✗ prop  {matched['player']:<25} {side}  "
                 f"REJECTED — {consensus_reason}  [{book_str_rej}]"
             )
+            _log_prop_skip(sport_label, _snap_ticker, matched.get("player", "?"), side,
+                           "consensus_rejected: " + consensus_reason[:90], adj_edge, k_side,
+                           {"books": {b: round(p, 4) for b, p in books_detail.items()},
+                            "fair_side": round(f_side, 4), "raw_edge_pct": round(raw_edge * 100, 2),
+                            "fair_source": prop_fair_source})
             continue
 
         confidence   = _book_confidence(books_detail)

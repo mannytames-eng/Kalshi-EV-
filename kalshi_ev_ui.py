@@ -1048,6 +1048,66 @@ def _save_bets(bets: list) -> bool:
                 pass
         return False
 
+# ── Daily data backup (2026-11-30) ─────────────────────────────────────────────
+# ev_bets.json is the immutable track record and lives on ONE volume. Once per UTC day
+# (and on startup if today's is missing) copy the key data files, gzipped, to
+# DATA_DIR/backups/<YYYY-MM-DD>/ and keep the last BACKUP_KEEP_DAYS. This protects
+# against corruption / a bad write / a bad deploy -- NOT against losing the volume itself
+# (enable Railway volume backups and pull periodic off-volume copies for that).
+# Never raises; ev_bets.json is only backed up if it parses as JSON.
+BACKUP_KEEP_DAYS = 14
+_BACKUP_FILES = ("ev_bets.json", "ev_history.json", "ev_pin_prices.json", "ev_alerted_keys.json",
+                 "ev_credit_usage.json", "ev_credit_by_component.json", "freshness_watch.json",
+                 "mma_watch.json", "ev_best_edge_log.jsonl", "ev_prop_skip_log.jsonl")
+_backup_failed_alerted = False
+
+def _run_data_backup() -> bool:
+    global _backup_failed_alerted
+    import gzip, shutil, re
+    try:
+        root = os.path.join(DATA_DIR, "backups")
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        dest = os.path.join(root, day)
+        if os.path.isdir(dest) and os.path.exists(os.path.join(dest, "ev_bets.json.gz")):
+            return True   # today's already done
+        tmp = dest + ".partial"
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp, exist_ok=True)
+        for name in _BACKUP_FILES:
+            src = os.path.join(DATA_DIR, name)
+            if not os.path.isfile(src):
+                continue
+            if name == "ev_bets.json":
+                with open(src) as f:
+                    json.load(f)   # raises if truncated/corrupt -> abort, keep old backups
+            with open(src, "rb") as fi, gzip.open(os.path.join(tmp, name + ".gz"), "wb") as fo:
+                shutil.copyfileobj(fi, fo)
+        shutil.rmtree(dest, ignore_errors=True)
+        os.replace(tmp, dest)
+        for old in sorted(d for d in os.listdir(root) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", d))[:-BACKUP_KEEP_DAYS]:
+            shutil.rmtree(os.path.join(root, old), ignore_errors=True)
+        print(f"  [backup] saved {day} to {dest}")
+        return True
+    except Exception as exc:
+        try:
+            shutil.rmtree(os.path.join(DATA_DIR, "backups", datetime.now(timezone.utc).strftime("%Y-%m-%d") + ".partial"), ignore_errors=True)
+        except Exception:
+            pass
+        print(f"  [backup] FAILED: {exc}")
+        if not _backup_failed_alerted:
+            _backup_failed_alerted = True
+            try:
+                send_discord(None, f"🚨 **Daily data backup failed** — `{exc}`")
+            except Exception:
+                pass
+        return False
+
+def _backup_loop() -> None:
+    while True:
+        _run_data_backup()
+        time.sleep(30 * 60)   # re-check twice an hour; the date check makes it once per UTC day
+
+
 _bets: list = _load_bets()
 print(f"  Bet store loaded: {len(_bets)} bets from {BETS_FILE}")
 _bets_lock = threading.RLock()   # reentrant — _add_new_bets holds this while calling _paper_kelly_stake → _compute_paper_balance
@@ -11145,6 +11205,9 @@ if __name__ == "__main__":
     # Watchdog monitors all bg threads and revives any that die
     tw = threading.Thread(target=_watchdog_loop, name="watchdog", daemon=True)
     tw.start()
+
+    # Daily on-volume backup of the bet record + logs (see _run_data_backup)
+    threading.Thread(target=_backup_loop, name="data-backup", daemon=True).start()
 
     # One-time backfill of actual_result on pre-fix settled prop bets
     threading.Thread(target=_backfill_actual_results, name="backfill-results", daemon=True).start()

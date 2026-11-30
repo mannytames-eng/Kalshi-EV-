@@ -704,6 +704,14 @@ _NBA_PROP_PREFIXES = ("KXNBAPTS", "KXNBAREB", "KXNBAAST", "KXNBA3PT", "KXNBAPRA"
 # -1.0) while the other 130 made +42.2u: big model-vs-market gaps weren't paying more.
 # Small sample, precautionary like the Outs gate. Forward-only, applied at creation.
 NBA_OFFLINE_HIGH_EDGE_THRESHOLD = 7.0   # pp, on raw_edge_pct
+# 2026-11-30: off-line NBA props more than this many counts from Pinnacle's posted line
+# ("rungs" in fair_band) are shadowed ($0, still tracked). Backfilled Pinnacle-close study
+# of the 141 off-line bets: 1-rung bets won 43 vs 26.9 expected at price (+16.1, z~3.8),
+# 2+-rung bets won 17 vs 19.5 (-2.4); difference z=3.4, same direction in all 5 stat types.
+# Pinnacle CLV can't see this (the count model prices both the flag and the close), so
+# extrapolation error only shows up in realized wins. Forward-only, applied at creation;
+# stored bets keep their shadow flag. Raise to 2 to fund 2-rung bets again.
+NBA_OFFLINE_MAX_LIVE_RUNGS = 1
 
 
 def _is_nba_offline(b: dict) -> bool:
@@ -713,6 +721,17 @@ def _is_nba_offline(b: dict) -> bool:
         return False
     try:
         return float((b.get("fair_band") or {}).get("rungs") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _nba_far_rung(b: dict) -> bool:
+    """Off-line NBA prop priced MORE than NBA_OFFLINE_MAX_LIVE_RUNGS counts from
+    Pinnacle's line -- shadowed at creation (see the constant's comment)."""
+    if not _is_nba_offline(b):
+        return False
+    try:
+        return float((b.get("fair_band") or {}).get("rungs") or 0) > NBA_OFFLINE_MAX_LIVE_RUNGS
     except (TypeError, ValueError):
         return False
 
@@ -2201,6 +2220,8 @@ def _add_new_bets(edges: list) -> list:
                 continue
             if e.get("edge_pct", 0) < EDGE_THRESHOLD * 100:
                 continue
+            if _nba_far_rung(e):
+                continue   # shadow ($0) -- must not take the player's one funded slot
             _bk = (e.get("matchup", ""), _parse_ticker_date(e.get("ticker", "")))
             _bp = e.get("kalshi", 0) or 0
             if _bk not in _best_prop or _bp > _best_prop[_bk]:
@@ -2371,6 +2392,8 @@ def _add_new_bets(edges: list) -> list:
                 _is_nba_offline(e)
                 and round(e.get("raw_edge", 0) * 100, 1) >= NBA_OFFLINE_HIGH_EDGE_THRESHOLD
             )
+            # Off-line NBA props >1 count from Pinnacle's line (2026-11-30) -- shadow too.
+            _nba_far = _nba_far_rung(e)
             # WNBA: only EXTRAPOLATED props run hypothetical shadow; exact-match
             # props + game lines fund normally (2026-07-22).
             # Retail-consensus NFL props (fair_source="retail_consensus", added
@@ -2383,7 +2406,7 @@ def _add_new_bets(edges: list) -> list:
             shadow      = ((_is_shadow(e.get("ticker", "")) and not _nba_offline_live(e, new=True))
                            or e.get("sanity_shadow", False)
                            or _tb_high_edge or _tb_overconfident or _tb_shadow_all
-                           or _outs_high_edge or _nba_high_edge or _wnba_hypo(e)
+                           or _outs_high_edge or _nba_high_edge or _nba_far or _wnba_hypo(e)
                            or e.get("fair_source") == "retail_consensus")
             _cal_mult = _stake_mults.get(_calib_bucket(e), 1.0)
             paper_stake = 0.0 if shadow else round(_paper_kelly_stake(

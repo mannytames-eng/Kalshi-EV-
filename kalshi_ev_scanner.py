@@ -3576,20 +3576,14 @@ WNBA_PROP_SERIES: Dict[str, str] = {
 # as MLB. Revisit only if Pinnacle is ever observed posting real NFL prop
 # alternates (unconfirmed as of this writing -- may just not offer them for
 # this sport, same as WNBA never offering them for basketball props).
+# 2026-11-30 (user call): NFL props narrowed to RECEPTIONS ONLY. The other four
+# series (pass yds / rush yds / reception yds / pass TDs) are no longer scanned or
+# priced (saves their credits); their settled/open bets still resolve normally via
+# the ticker-based settlement + ESPN stat maps in kalshi_ev_ui.py, which are unchanged.
 NFL_PROP_SERIES: Dict[str, str] = {
-    "KXNFLPASSYDS": "player_pass_yds",
-    "KXNFLRSHYDS":  "player_rush_yds",
-    "KXNFLRECYDS":  "player_reception_yds",
     "KXNFLREC":     "player_receptions",
-    "KXNFLPASSTDS": "player_pass_tds",
 }
-NFL_PLAYER_PROP_MARKETS = (
-    "player_pass_yds,"
-    "player_rush_yds,"
-    "player_reception_yds,"
-    "player_receptions,"
-    "player_pass_tds"
-)
+NFL_PLAYER_PROP_MARKETS = "player_receptions"
 
 # NHL goalie saves (added 2026-10-20). Verified against Kalshi's live /series
 # list: the only NHL player-stat series are KXNHLSAVE (saves, ONE threshold per

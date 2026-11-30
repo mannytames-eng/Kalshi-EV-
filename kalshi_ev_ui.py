@@ -329,7 +329,7 @@ def _nba_props_refresh_interval() -> int:
 # UNVERIFIED live: whether Pinnacle posts NHL saves via the Odds API at all --
 # first slate's "Pinnacle coverage" log line answers it; without Pinnacle the
 # edges can only come from the shadow-forced retail-consensus fallback.
-NHL_PROPS_ENABLED                  = True
+NHL_PROPS_ENABLED                  = False  # STOPPED 2026-11-30 (user call): 0/12 on shadow saves bets, mean 6.4 saves under the line; settled record kept, open bets still resolve
 NHL_WINDOW_START_H                 = 10
 NHL_WINDOW_END_H                   = 22
 NHL_PROPS_REFRESH_SECONDS          = 20 * 60

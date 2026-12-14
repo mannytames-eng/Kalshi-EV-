@@ -736,6 +736,31 @@ def _nba_far_rung(b: dict) -> bool:
         return False
 
 
+# 2026-12-14 (user-approved): forward-only SHADOW test of 2-rung off-line 3PT props.
+# The 1-rung rule above already shadows these (they stay $0), so nothing changes in
+# staking -- this only TAGS new 2-rung threes bets (`far_rung_test`) so the cohort is
+# cleanly separable and pre-registered. Why threes: best NBA market; only 7 settled
+# 2-rung threes existed when the rule went in (2 wins, +1.2u, t=0.2) -- far too few to
+# say the rule is wrong for this stat. Cohort starts with bets flagged AFTER this ships
+# (the Jabari Smith 4+ threes winner of 2026-12-11 is deliberately excluded: it was
+# picked out because it won). PROMOTE only if, at >= NBA_FAR_TEST_PROMOTE_N settled
+# bets, flat units > 0 AND wins beat the price-implied expectation with z >= 1;
+# otherwise the rule stands. Report: nba_far_rung_test.py. Promotion = a deliberate,
+# separate change (per-stat max rungs), never automatic.
+NBA_FAR_TEST_TAG = "3pt_2rung_20261214"
+NBA_FAR_TEST_PROMOTE_N = 30
+
+
+def _nba_far_test_cohort(b: dict) -> bool:
+    """New 2-rung off-line threes bet (the shadow test cohort). Works on edge dicts."""
+    if not _is_nba_offline(b) or not (b.get("ticker") or "").upper().startswith("KXNBA3PT"):
+        return False
+    try:
+        return float((b.get("fair_band") or {}).get("rungs") or 0) == NBA_OFFLINE_MAX_LIVE_RUNGS + 1
+    except (TypeError, ValueError):
+        return False
+
+
 def _nba_offline_live(b: dict, new: bool = False) -> bool:
     """True if this off-line NBA prop is funded rather than shadow. `new=True` for a
     fresh edge being logged now; for stored bets, only those flagged at/after the
@@ -2068,6 +2093,48 @@ for _b in _bets:
         _b["line_regime"] = "pre_whole_inning_filter"
         _data_fixed = True
 
+# EXPLICIT FREEZE EXCEPTION #3 (2026-12-14, user-directed): every NFL PROP bet flagged
+# before the cutoff becomes SHADOW -- $0 stake/P&L, excluded from the live headline
+# stats, still tracked (hypothetical Kelly + flat units) in the Shadowed ledger. User's
+# call after NFL props lost money live; NFL game lines were never live and are untouched.
+# This is a deliberate, one-time override of freeze-settled-bets (the record is moved,
+# not deleted): original stake/pnl are stored on each bet under `legacy_live` and the
+# whole pre-migration file is copied to ev_bets.pre_nfl_shadow_20261214.json first, so it
+# is fully reversible. NFL props flagged AFTER the cutoff (receptions only) stay live.
+# Idempotent: guarded on shadow still False. Outcome-independent (every bet, win or loss).
+NFL_PROPS_SHADOW_CUTOFF = "2026-12-14T00:00:00+00:00"
+_NFL_GAME_LINE_PREFIXES = ("KXNFLGAME", "KXNFLSPREAD", "KXNFLTOTAL")
+_nfl_to_shadow = [
+    _b for _b in _bets
+    if (_b.get("ticker", "") or "").upper().startswith("KXNFL")
+    and not (_b.get("ticker", "") or "").upper().startswith(_NFL_GAME_LINE_PREFIXES)
+    and not _b.get("shadow")
+    and (_b.get("flagged_at") or "") < NFL_PROPS_SHADOW_CUTOFF
+]
+if _nfl_to_shadow:
+    try:
+        import shutil as _shutil
+        _bak = os.path.join(DATA_DIR, "ev_bets.pre_nfl_shadow_20261214.json")
+        if os.path.exists(BETS_FILE) and not os.path.exists(_bak):
+            _shutil.copy2(BETS_FILE, _bak)
+    except Exception as _e:
+        print(f"  [nfl-shadow] pre-migration copy failed ({_e!r}) -- continuing")
+    for _b in _nfl_to_shadow:
+        _b["legacy_live"] = {
+            "paper_stake": _b.get("paper_stake"), "pnl": _b.get("pnl"),
+            "paper_pnl": _b.get("paper_pnl"), "daily_capped": _b.get("daily_capped"),
+        }
+        _b["shadow"] = True
+        _b["paper_stake"] = 0.0
+        if _b.get("pnl") is not None:
+            _b["pnl"] = 0.0
+        if _b.get("paper_pnl") is not None:
+            _b["paper_pnl"] = 0.0
+        _b["nfl_props_shadowed"] = "20261214_user_directed"
+    _data_fixed = True
+    print(f"  FREEZE EXCEPTION #3 (user-directed): {len(_nfl_to_shadow)} pre-2026-12-14 "
+          f"NFL prop bets moved to shadow ($0 stake/pnl; originals in legacy_live)")
+
 if _data_fixed:
     _save_bets(_bets)
     print("  Applied one-time data corrections (CLV/pin_entry upgrades)")
@@ -2589,6 +2656,8 @@ def _add_new_bets(edges: list) -> list:
                 "orderbook_after_latency":    None,
                 "orderbook_after_latency_ts": None,
             }
+            if shadow and _nba_far_test_cohort(e):
+                new_bet["far_rung_test"] = NBA_FAR_TEST_TAG   # 2026-12-14 threes test cohort
 
             _bets.append(new_bet)
             newly_added.append(new_bet)

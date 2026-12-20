@@ -711,7 +711,13 @@ NBA_OFFLINE_HIGH_EDGE_THRESHOLD = 7.0   # pp, on raw_edge_pct
 # Pinnacle CLV can't see this (the count model prices both the flag and the close), so
 # extrapolation error only shows up in realized wins. Forward-only, applied at creation;
 # stored bets keep their shadow flag. Raise to 2 to fund 2-rung bets again.
-NBA_OFFLINE_MAX_LIVE_RUNGS = 1
+# 2026-12-20 (user call): rung cap REMOVED -- every off-line NBA prop that clears the
+# normal edge floor funds, however many counts from Pinnacle's line. This overrides the
+# 2026-11-30 study above (2+-rung bets: 17 wins vs 19.5 expected; 1-rung: 43 vs 26.9).
+# The scanner's own per-stat distance limits (COUNT_MODEL_MAX_RUNGS_BY_TYPE) still decide
+# what gets priced at all. Side effect: the 3PT 2-rung shadow test cohort
+# (_nba_far_test_cohort) no longer tags new bets. The 7pp high-edge shadow rule is unchanged.
+NBA_OFFLINE_MAX_LIVE_RUNGS = 99
 
 
 def _is_nba_offline(b: dict) -> bool:

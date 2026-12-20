@@ -5187,6 +5187,14 @@ def _get_performance(since: Optional[str] = None) -> dict:
                 "pnl_dollars": None,
             })
 
+    # 2026-12-20 (user call): hide NBA "(shadow)" rows that don't have enough settled bets
+    # to read (the "Insufficient data (1)" clutter, and the empty placeholders above).
+    # Display only -- the bets stay in the record, and a shadow row reappears on its own
+    # once it reaches MIN_SAMPLE settled bets.
+    type_breakdown = [t for t in type_breakdown
+                      if not (t["label"].startswith("NBA ") and t["label"].endswith(" (shadow)")
+                              and t.get("insufficient_data"))]
+
     # Total Kelly P&L as % of bankroll
     total_kelly_pct = round(sum(kelly_pnls) * 100, 3) if kelly_pnls else None
 

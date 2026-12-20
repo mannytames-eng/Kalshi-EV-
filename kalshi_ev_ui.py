@@ -711,7 +711,13 @@ NBA_OFFLINE_HIGH_EDGE_THRESHOLD = 7.0   # pp, on raw_edge_pct
 # Pinnacle CLV can't see this (the count model prices both the flag and the close), so
 # extrapolation error only shows up in realized wins. Forward-only, applied at creation;
 # stored bets keep their shadow flag. Raise to 2 to fund 2-rung bets again.
-NBA_OFFLINE_MAX_LIVE_RUNGS = 1
+# 2026-12-20 (user call): rung cap REMOVED -- every off-line NBA prop that clears the
+# normal edge floor funds, however many counts from Pinnacle's line. This overrides the
+# 2026-11-30 study above (2+-rung bets: 17 wins vs 19.5 expected; 1-rung: 43 vs 26.9).
+# The scanner's own per-stat distance limits (COUNT_MODEL_MAX_RUNGS_BY_TYPE) still decide
+# what gets priced at all. Side effect: the 3PT 2-rung shadow test cohort
+# (_nba_far_test_cohort) no longer tags new bets. The 7pp high-edge shadow rule is unchanged.
+NBA_OFFLINE_MAX_LIVE_RUNGS = 99
 
 
 def _is_nba_offline(b: dict) -> bool:
@@ -761,13 +767,21 @@ def _nba_far_test_cohort(b: dict) -> bool:
         return False
 
 
+def _is_nba_prop(b: dict) -> bool:
+    """Any NBA player prop (exact-line OR off-line). Game lines are not props."""
+    return (b.get("ticker") or "").upper().startswith(_NBA_PROP_PREFIXES)
+
+
 def _nba_offline_live(b: dict, new: bool = False) -> bool:
-    """True if this off-line NBA prop is funded rather than shadow. `new=True` for a
-    fresh edge being logged now; for stored bets, only those flagged at/after the
-    go-live instant (earlier ones were shadow by construction)."""
-    if not _is_nba_offline(b):
+    """True if this NBA prop is funded rather than shadow. `new=True` for a fresh edge
+    being logged now; for stored bets, those flagged at/after the go-live instant, or
+    retro-funded by the 2026-12-20 migration (`nba_retro_funded`).
+    2026-12-20 (user call): applies to EXACT-line props too, not just off-line ones
+    (name kept for the call sites). The 7pp high-edge shadow rule is separate and
+    still only applies to off-line props."""
+    if not _is_nba_prop(b):
         return False
-    return new or (b.get("flagged_at") or "") >= NBA_OFFLINE_LIVE_FROM
+    return new or bool(b.get("nba_retro_funded")) or (b.get("flagged_at") or "") >= NBA_OFFLINE_LIVE_FROM
 
 
 def _wnba_hypo(b: dict) -> bool:
@@ -1690,6 +1704,64 @@ for _b in _bets:
             _data_fixed = True
             print(f"  FREEZE EXCEPTION (user-directed): funded Pecko pitcher-outs at half-Kelly "
                   f"— stake ${_stake:.2f}, pnl ${_pnl:+.2f} (was $0 shadow)")
+
+# EXPLICIT FREEZE EXCEPTION #3 (2026-12-20, user-directed): retro-fund past NBA props.
+# The user directed funding EVERY past NBA prop bet that the current rules would have
+# funded (exact-line + off-line, any rung) -- a deliberate, bulk override of
+# freeze-settled-bets, knowingly applied to settled results (outcome-dependent: the
+# user has seen the results). "Current rules" = what a new bet gets at creation:
+# still shadow if sanity_shadow, or off-line with raw edge >= NBA_OFFLINE_HIGH_EDGE_THRESHOLD.
+# One funded prop per player per game (earliest-flagged wins, matching the settled-bet
+# live behavior); the others in that slot stay $0 shadow, not correlated -- set
+# NBA_RETRO_ONE_PER_SLOT = False to fund every one of them instead. Sizing mirrors the
+# Pecko exception: edge/(1-k) x kelly fraction x stamped time/clv mults, 3% cap, on the
+# flat $1000 basis; pnl = stake*(1-k)/k if won, -stake if lost. Idempotent: guarded by
+# the nba_retro_funded stamp, and a bet that fails a predicate is simply skipped again.
+NBA_RETRO_ONE_PER_SLOT = True
+_retro_slots_funded = set()
+for _b in _bets:   # slots already holding a real (funded, non-correlated) NBA prop
+    if (_is_nba_prop(_b) and not _b.get("shadow") and not _b.get("correlated")
+            and (_b.get("paper_stake") or 0) > 0):
+        _retro_slots_funded.add((_b.get("matchup", ""), _parse_ticker_date(_b.get("ticker", ""))))
+_retro_n = 0
+for _b in sorted((x for x in _bets if _is_nba_prop(x)), key=lambda x: x.get("flagged_at", "")):
+    if (not _b.get("shadow") or _b.get("nba_retro_funded") or _b.get("correlated")
+            or _b.get("clv_source") == "corrupted_utc" or _b.get("sanity_shadow")
+            or _b.get("status") not in ("open", "won", "lost")):
+        continue
+    if _is_nba_offline(_b) and (_b.get("raw_edge_pct") or 0) >= NBA_OFFLINE_HIGH_EDGE_THRESHOLD:
+        continue   # same high-edge gate a new bet faces
+    _slot = (_b.get("matchup", ""), _parse_ticker_date(_b.get("ticker", "")))
+    if NBA_RETRO_ONE_PER_SLOT and _slot in _retro_slots_funded:
+        continue
+    _e = (_b.get("edge_pct") or 0) / 100.0
+    _k = _b.get("kalshi_price") or 0
+    if not (0 < _k < 1 and _e > 0):
+        continue
+    _stake = round(min(_e / (1 - _k)
+                       * (_b.get("kelly_fraction_applied") or PAPER_KELLY_FRACTION)
+                       * (_b.get("time_mult_applied") or 1.0)
+                       * (_b.get("clv_mult_applied") or 1.0),
+                       (_b.get("kelly_cap_applied") or PAPER_KELLY_CAP)) * PAPER_START_BALANCE, 2)
+    if _b.get("status") == "won":
+        _pnl = round(_stake * (1 - _k) / _k, 2)
+    elif _b.get("status") == "lost":
+        _pnl = round(-_stake, 2)
+    else:
+        _pnl = _b.get("pnl")
+    _b["paper_stake"]       = _stake
+    _b["shadow"]            = False
+    _b["pnl"]               = _pnl
+    _b["paper_pnl"]         = _pnl
+    _b["nba_retro_funded"]  = True
+    _b["freeze_exception"]  = "unshadow_nba_20261220_user_directed"
+    _retro_slots_funded.add(_slot)
+    _retro_n += 1
+    _data_fixed = True
+    print(f"  FREEZE EXCEPTION (user-directed): retro-funded NBA prop {_b.get('id','?')} "
+          f"[{_b.get('status')}] stake ${_stake:.2f} pnl {_pnl if _pnl is None else f'${_pnl:+.2f}'}")
+if _retro_n:
+    print(f"  NBA retro-funding: {_retro_n} past bets funded")
 
 # Fix: bets silently halved by the retroactive-resize migration (now removed
 # above). That migration was a one-time historical correction for the June
